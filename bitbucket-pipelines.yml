@@ -1,0 +1,195 @@
+image: mingc/android-build-box:latest
+
+definitions:
+  caches:
+    flutter: ~/.pub-cache
+    fvm: ~/.fvm
+    gradle: ~/.gradle/caches
+    gradlewrapper: ~/.gradle/wrapper
+    shorebird: ~/.shorebird
+    cocoapods: ~/Library/Caches/CocoaPods
+
+options:
+  size: 4x
+
+pipelines:
+  branches:
+    qa:
+      - step:
+          name: Build iOS QA Release
+          runs-on:
+            - self.hosted
+            - merina.imac
+            - macos
+          caches:
+            - flutter
+            - fvm
+            - cocoapods
+          script:
+            # Setup Flutter with FVM
+            - export PATH="$PATH:$HOME/.pub-cache/bin"
+            - fvm use --force
+            - export FLUTTER_VERSION=$(python3 -c "import json; print(json.load(open('.fvmrc'))['flutter'])")
+            - export PATH="$(pwd)/.fvm/flutter_sdk/bin:$PATH"
+            - flutter --version
+            
+            # Setup environment files for all flavors
+            - echo "$ENV_DEV" | base64 -d > packages/core/.dev.env
+            - echo "$ENV_QA" | base64 -d > packages/core/.qa.env
+            - echo "$ENV_PROD" | base64 -d > packages/core/.prod.env
+            
+            # iOS-specific Firebase setup
+            - echo "$GOOGLE_SERVICE_INFO_DEV" > ios/Runner/Firebase/Dev/GoogleService-Info.plist
+            - echo "$GOOGLE_SERVICE_INFO_QA" > ios/Runner/Firebase/QA/GoogleService-Info.plist
+            - echo "$GOOGLE_SERVICE_INFO_PROD" > ios/Runner/Firebase/Prod/GoogleService-Info.plist
+            
+            # Get all dependencies first
+            - fvm flutter pub get
+            
+            # Setup translation credentials and fetch
+            - echo "$TRANSLATION_CREDENTIALS" > packages/common/credentials.json
+            - cd packages/common && fvm dart run flutter_translation_sheet:main fetch
+            - cd "$BITBUCKET_CLONE_DIR"
+            
+            # Run build_runner in all packages (optimized)
+            - |
+              for pubspec in packages/*/pubspec.yaml; do
+                pkg_dir="$(dirname "$pubspec")"
+                if grep -q "^[[:space:]]*build_runner:" "$pubspec"; then
+                  echo "Running build_runner in $pkg_dir"
+                  cd "$pkg_dir"
+                  fvm flutter pub run build_runner build --delete-conflicting-outputs
+                  cd - > /dev/null
+                fi
+              done
+            
+            # iOS-specific: Install CocoaPods dependencies
+            - cd ios && rm -f Podfile.lock && pod install --repo-update && cd ..
+
+            # Use preinstalled Shorebird CLI
+            - export PATH="$HOME/.shorebird/bin:$PATH"
+            - export SHOREBIRD_TOKEN="$SHOREBIRD_TOKEN"
+            - shorebird --version
+            - cd "$BITBUCKET_CLONE_DIR"
+            
+            # Build iOS IPA with Shorebird
+            - shorebird release ios --flutter-version=$FLUTTER_VERSION --build-name=2.0.0 --build-number=$BITBUCKET_BUILD_NUMBER --flavor qa -t lib/main_qa.dart -- --export-options-plist=ios/export_options_qa.plist
+            
+            # Setup Firebase service account
+            - echo "$FIREBASE_SERVICE_ACCOUNT_QA" | base64 -d > $HOME/firebase-service-account.json
+            - export GOOGLE_APPLICATION_CREDENTIALS=$HOME/firebase-service-account.json
+            - firebase --version
+            
+            # Deploy to Firebase App Distribution
+            - |
+              firebase appdistribution:distribute build/ios/ipa/*.ipa \
+                --app $FIREBASE_APP_ID_IOS_QA \
+                --groups "ios" \
+                --release-notes "Build #$BITBUCKET_BUILD_NUMBER from branch $BITBUCKET_BRANCH"
+          artifacts:
+            - build/ios/ipa/*.ipa
+            - build/ios/symbols/**/*
+      - step:
+          name: Build Android QA Release
+          caches:
+            - flutter
+            - fvm
+            - gradle
+            - gradlewrapper
+          script:
+            # Setup Flutter with FVM
+            - dart pub global activate fvm
+            - export PATH="$PATH:$HOME/.pub-cache/bin"
+            - fvm install
+            - fvm use --force
+            - export FLUTTER_VERSION=$(python3 -c "import json; print(json.load(open('.fvmrc'))['flutter'])")
+            - export PATH="$(pwd)/.fvm/flutter_sdk/bin:$PATH"
+            - flutter --version
+            
+            # Setup environment files for all flavors
+            - echo "$ENV_DEV" | base64 -d > packages/core/.dev.env
+            - echo "$ENV_QA" | base64 -d > packages/core/.qa.env
+            - echo "$ENV_PROD" | base64 -d > packages/core/.prod.env
+            
+            # Android-specific Firebase setup
+            - echo "$GOOGLE_SERVICE_DEV" > android/app/src/dev/google-services.json
+            - echo "$GOOGLE_SERVICE_QA" > android/app/src/qa/google-services.json
+            - echo "$GOOGLE_SERVICE_PROD" > android/app/src/prod/google-services.json
+
+            # Android signing
+            - echo "$LOCAL_PROPERTIES" | base64 -d > android/local.properties
+            - echo "$KEY_PROPERTIES" | base64 -d > android/key.properties
+            - echo "android/key.properties (masked):"
+            - sed -E 's/(^.*=).*/\1***masked***/' android/key.properties
+            - mkdir -p android/keystore
+            - echo "$ANDROID_KEYSTORE" | base64 -d > android/keystore/tonggarden.jks
+            - |
+              echo "Validating Android signing inputs"
+              test -f android/key.properties || { echo "android/key.properties is missing"; exit 1; }
+              test -f android/keystore/tonggarden.jks || { echo "android/keystore/tonggarden.jks is missing"; exit 1; }
+              for key in qa.storeFile qa.storePassword qa.keyAlias qa.keyPassword; do
+                if ! grep -q "^${key}=" android/key.properties; then
+                  echo "Missing ${key} in android/key.properties"
+                  exit 1
+                fi
+              done
+              resolved_store_file=$(grep '^qa.storeFile=' android/key.properties | cut -d'=' -f2-)
+              echo "Resolved qa.storeFile: ${resolved_store_file}"
+              if [ "$resolved_store_file" = "../keystore/tonggarden.jks" ]; then
+                echo "qa.storeFile matches expected Bitbucket keystore path"
+              else
+                echo "qa.storeFile differs from expected Bitbucket path"
+              fi
+
+            # Configure Gradle to prevent daemon crashes
+            - mkdir -p ~/.gradle
+            - echo "org.gradle.jvmargs=-Xms1024m -Xmx4096m -XX:MaxMetaspaceSize=1024m -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8" >> ~/.gradle/gradle.properties
+            - echo "org.gradle.daemon=false" >> ~/.gradle/gradle.properties
+            - echo "org.gradle.parallel=false" >> ~/.gradle/gradle.properties
+            - echo "org.gradle.configureondemand=false" >> ~/.gradle/gradle.properties
+            
+            # Get all dependencies first
+            - fvm flutter pub get
+            
+            # Setup translation credentials and fetch
+            - echo "$TRANSLATION_CREDENTIALS" > packages/common/credentials.json
+            - cd packages/common && fvm dart run flutter_translation_sheet:main fetch && cd ../..
+            - cd "$BITBUCKET_CLONE_DIR"
+            
+            # Run build_runner in all packages (optimized)
+            - |
+              for pubspec in packages/*/pubspec.yaml; do
+                pkg_dir="$(dirname "$pubspec")"
+                if grep -q "^[[:space:]]*build_runner:" "$pubspec"; then
+                  echo "Running build_runner in $pkg_dir"
+                  cd "$pkg_dir"
+                  fvm flutter pub run build_runner build --delete-conflicting-outputs
+                  cd - > /dev/null
+                fi
+              done
+
+            # Install Shorebird CLI
+            - curl --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/shorebirdtech/install/main/install.sh -sSf | bash -s -- --force
+            - export PATH="$HOME/.shorebird/bin:$PATH"
+            - export SHOREBIRD_TOKEN="$SHOREBIRD_TOKEN"
+            - shorebird --version
+            - cd "$BITBUCKET_CLONE_DIR"
+            
+            # Build Android APK with Shorebird
+            - shorebird release android --flutter-version=$FLUTTER_VERSION --artifact apk --build-name=2.0.0 --build-number=$BITBUCKET_BUILD_NUMBER --flavor qa -t lib/main_qa.dart -- --obfuscate --split-debug-info=build/app/symbols
+            
+            # Setup Firebase service account
+            - echo "$FIREBASE_SERVICE_ACCOUNT_QA" | base64 -d > $HOME/firebase-service-account.json
+            - export GOOGLE_APPLICATION_CREDENTIALS=$HOME/firebase-service-account.json
+            - curl -sL https://firebase.tools | bash
+            
+            # Deploy to Firebase App Distribution
+            - |
+              firebase appdistribution:distribute build/app/outputs/flutter-apk/app-qa-release.apk \
+                --app $FIREBASE_APP_ID_ANDROID_QA \
+                --groups "android" \
+                --release-notes "Build #$BITBUCKET_BUILD_NUMBER from branch $BITBUCKET_BRANCH"
+          artifacts:
+            - build/app/outputs/**/*.apk
+            - build/app/outputs/**/mapping.txt
+            - build/app/symbols/**/*

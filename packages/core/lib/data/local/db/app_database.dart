@@ -1,0 +1,78 @@
+import 'dart:io';
+
+import 'package:core/data/local/db/entity/setting_entity.dart';
+import 'package:drift/drift.dart';
+import 'package:drift_flutter/drift_flutter.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:riverpod_annotation/riverpod_annotation.dart';
+import 'package:drift/isolate.dart';
+import 'package:drift/native.dart';
+import 'package:path/path.dart' as path;
+
+part 'app_database.g.dart';
+
+@Riverpod(keepAlive: true)
+AppDatabase appDatabase(Ref ref) => AppDatabase();
+
+Future<DriftIsolate> createIsolateWithSpawn() async {
+  final token = RootIsolateToken.instance!;
+  return await DriftIsolate.spawn(() {
+    // This function runs in a new isolate, so we must first initialize the
+    // messenger to use platform channels.
+    BackgroundIsolateBinaryMessenger.ensureInitialized(token);
+
+    // The callback to DriftIsolate.spawn() must return the database connection
+    // to use.
+    return LazyDatabase(() async {
+      // Note that this runs on a background isolate, which only started to
+      // support platform channels in Flutter 3.7. For earlier Flutter versions,
+      // a workaround is described later in this article.
+      final dbFolder = await getApplicationDocumentsDirectory();
+      final dbPath = path.join(dbFolder.path, 'easy_sales');
+
+      return NativeDatabase(File(dbPath));
+    });
+  });
+}
+
+@DriftDatabase(tables: [SettingEntity], daos: [
+ 
+  ],
+)
+class AppDatabase extends _$AppDatabase {
+  // After generating code, this class needs to define a `schemaVersion` getter
+  // and a constructor telling drift where the database should be stored.
+  // These are described in the getting started guide: https://drift.simonbinder.eu/setup/
+  AppDatabase([QueryExecutor? executor]) : super(executor ?? _openConnection());
+
+  @override
+  int get schemaVersion => 1;
+
+  static QueryExecutor _openConnection() {
+    // `driftDatabase` from `package:drift_flutter` stores the database in
+    return driftDatabase(name: 'easy_sales');
+  }
+
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+    // onUpgrade: stepByStep(
+    // from1To2: (m, schema) async {
+    //   await m.createTable(schema.mCustomerEntity);
+    // },
+    // ),
+    beforeOpen: (details) async {
+      if (details.wasCreated) {
+        // This database is being created for the first time.
+      }
+      if (details.hadUpgrade) {
+        // This database was upgraded from a previous version.
+      }
+      //  sqlite3, foreign key references aren't enabled by default.
+      // To enable them, run:
+      await customStatement('PRAGMA foreign_keys = ON');
+    },
+
+    //onCreate: (migrator) {},
+  );
+}

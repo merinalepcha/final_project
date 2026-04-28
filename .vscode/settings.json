@@ -1,0 +1,17 @@
+{
+  "dart.flutterSdkPath": ".fvm/versions/3.38.10",
+  "dart.analysisExcludedFolders": [
+    ".fvm",
+    "bin",
+    "obj"
+  ],
+  "search.exclude": {
+    "**/.fvm": true
+  },
+  "files.watcherExclude": {
+    "**/.fvm": true,
+    "**/bin/**": true,
+    "**/obj/**": true
+  },
+  "yaml.schemaStore.enable": false
+}
